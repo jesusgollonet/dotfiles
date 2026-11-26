@@ -12,6 +12,7 @@
 
 - `track acme` + Enter: immediately switch to the saved project/task.
 - `track atlas` + Enter: switch again.
+- `track acme 30m` + Enter: add 30 minutes to today's acme task without touching the running timer. Also `1h`, `1h30`, `1:30`, `1.5` (hours), `90m`.
 - `track stop` + Enter: stop your running Harvest timer.
 - `track status` + Enter: show what's running.
 - `track` + Enter: browse project/task assignments and saved shortcuts. Enter starts the selected timer; ⌘S saves a shortcut. The action menu also lets you remove shortcuts.
@@ -19,6 +20,8 @@
 A **Today** section at the top shows your hours for each project/task tracked today, with the running timer highlighted and a **Total** row (also in the section header and the window title). Enter on that row stops it; Enter on any other row resumes it. Searching filters the section like the project list, and `status`, `stop` or `today` show the whole day. The section opens with the last known hours and updates once Harvest responds; a row is only marked **Running** after that, since timers may have changed in the Harvest app or website. Hours for a running timer are current when the view loads; **⌘R** updates them.
 
 With an empty search the picker shows Today, favorites and saved shortcuts, then your four most recent/frequent tasks not already tracked today. Typing shows up to eight recent/frequent matches followed by every other matching project/task. **⌘D** adds or removes a favorite without needing a name. **⌘S** saves a named shortcut for direct commands. Successful starts through this extension build local usage history; older uses gradually lose weight, with a seven-day half-life. History and favorites stay in Raycast's local storage, outside this repository. Harvest website favorites/history are not imported.
+
+**Add Time** (⌘T) on any row adds 0:15, 0:30, 1:00, 2:00 or a custom amount to today, with no note. The running timer keeps going. With duration tracking, the time goes on top of today's latest entry for that task that has no notes and isn't locked or running; otherwise it becomes a new stopped entry. With start/end-time tracking, it becomes a new entry ending now, and can't reach back past midnight. A name with an unknown shortcut, like `track design 30m`, opens the picker filtered to `design` with Enter set to add 0:30.
 
 Typing an alias followed by a space moves to Raycast's argument field. An unknown shortcut opens a filtered picker, so it never guesses which task to charge. A matching saved shortcut starts only when you execute the command, not while typing.
 

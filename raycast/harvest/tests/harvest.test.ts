@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Harvest, MetadataCache, harvestTimeZones, localDate } from "../src/harvest.ts";
+import { Harvest, MetadataCache, clockTime, harvestTimeZones, localDate, localMinutes } from "../src/harvest.ts";
 
 const option = { project: { id: 10, name: "Atlas" }, task: { id: 20, name: "Development" }, client: { id: 30, name: "Client" } };
 const today = localDate(new Date(), "Europe/Madrid");
 const entry = (overrides = {}) => ({ ...option, id: 100, spent_date: today, is_running: false, is_locked: false, notes: null, updated_at: "2026-01-01", ...overrides });
 
-function mock({ running = [], entries = [], assigned = true, failStart = false, timezone = "Europe/Madrid" }: { running?: ReturnType<typeof entry>[]; entries?: ReturnType<typeof entry>[]; assigned?: boolean; failStart?: boolean; timezone?: string } = {}) {
+function mock({ running = [], entries = [], assigned = true, failStart = false, timezone = "Europe/Madrid", timestamps = false }: { running?: ReturnType<typeof entry>[]; entries?: ReturnType<typeof entry>[]; assigned?: boolean; failStart?: boolean; timezone?: string; timestamps?: boolean } = {}) {
   const calls: { path: string; method: string; body: unknown }[] = [];
   const request: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -14,12 +14,16 @@ function mock({ running = [], entries = [], assigned = true, failStart = false, 
     const method = init?.method || "GET";
     calls.push({ path: path + url.search, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
     let data: unknown = {};
+    if (failStart && (path.endsWith("/restart") || method === "POST")) return new Response("{}", { status: 422 });
     if (path === "users/me") data = { id: 99, timezone };
+    else if (path === "company") data = { wants_timestamp_timers: timestamps };
+    else if (path === "time_entries" && method === "POST") data = { ...entry({ id: 200 }), ...JSON.parse(String(init?.body)) };
+    else if (path.startsWith("time_entries/") && method === "PATCH" && init?.body) data = { ...entry(), ...JSON.parse(String(init.body)) };
     else if (path === "users/me/project_assignments") data = { project_assignments: assigned ? [{ ...option, is_active: true, task_assignments: [{ is_active: true, task: option.task }] }] : [], links: { next: null } };
     else if (path === "time_entries" && method === "GET") {
       assert.equal(url.searchParams.get("user_id"), "99", "Admin queries must only return the authenticated user's entries");
       data = { time_entries: url.searchParams.has("is_running") ? running : entries, links: { next: null } };
-    } else if (failStart && (path.endsWith("/restart") || method === "POST")) return new Response("{}", { status: 422 });
+    }
     return new Response(JSON.stringify(data), { status: 200 });
   };
   return { api: new Harvest("token", "account", request), request, calls, mutations: () => calls.filter((c) => c.method !== "GET") };
@@ -167,4 +171,54 @@ test("starting a timer updates the cached day so a reopen shows the new timer", 
   assert.deepEqual(api.cachedDay()?.map((e) => [e.id, e.is_running]), [[1, false], [2, true]]);
   await api.stop(99);
   assert.deepEqual(api.cachedDay()?.map((e) => e.is_running), [false, false]);
+});
+
+test("added time goes on top of today's note-free stopped entry and leaves the timer running", async () => {
+  const { api, mutations } = mock({
+    running: [entry({ id: 50, project: { id: 11, name: "Acme" }, is_running: true })],
+    entries: [entry({ hours: 1.25 }), entry({ id: 101, notes: "Call", hours: 2 })],
+  });
+  await api.addTime(option, 0.5);
+  assert.deepEqual(mutations(), [{ path: "time_entries/100", method: "PATCH", body: { hours: 1.75 } }]);
+});
+
+test("added time on the running task, or with no reusable entry, becomes a new stopped entry", async () => {
+  for (const entries of [[entry({ is_running: true, hours: 1 })], [entry({ is_locked: true })], []]) {
+    const { api, mutations } = mock({ entries });
+    await api.addTime(option, 0.25);
+    assert.deepEqual(mutations(), [{ path: "time_entries", method: "POST", body: { project_id: 10, task_id: 20, spent_date: today, hours: 0.25 } }]);
+  }
+});
+
+test("start/end-time accounts record added time as a block ending now", async () => {
+  const now = new Date("2026-11-23T14:10:00Z"); // 15:10 in Madrid
+  const { api, mutations } = mock({ timestamps: true, entries: [entry({ hours: 1 })] });
+  await api.addTime(option, 1.5, now);
+  assert.deepEqual(mutations(), [{ path: "time_entries", method: "POST", body: { project_id: 10, task_id: 20, spent_date: "2026-11-23", started_time: "1:40pm", ended_time: "3:10pm" } }]);
+  await assert.rejects(api.addTime(option, 16, now), /more time than has passed/);
+  assert.equal(mutations().length, 1);
+});
+
+test("added time to an unassigned task makes no mutations", async () => {
+  const { api, mutations } = mock({ assigned: false });
+  await assert.rejects(api.addTime(option, 1), /no longer assigned/);
+  assert.deepEqual(mutations(), []);
+});
+
+test("local clock helpers follow the Harvest timezone", () => {
+  assert.equal(localMinutes(new Date("2026-11-23T23:05:00Z"), "Madrid"), 5);
+  assert.equal(clockTime(0), "12:00am");
+  assert.equal(clockTime(12 * 60 + 5), "12:05pm");
+  assert.equal(clockTime(23 * 60 + 59), "11:59pm");
+});
+
+test("added time updates the cached day without changing the running timer", async () => {
+  const store = new Map<string, string>();
+  const storage = { get: (k: string) => store.get(k), set: (k: string, v: string) => { store.set(k, v); } };
+  const other = entry({ id: 1, project: { id: 11, name: "Other" }, is_running: true, hours: 2 });
+  const { request } = mock({ entries: [other], running: [other] });
+  const api = new Harvest("token", "account", request, new MetadataCache(storage));
+  await api.day(await api.user());
+  await api.addTime(option, 0.5);
+  assert.deepEqual(api.cachedDay()?.map((e) => [e.id, e.is_running, e.hours]), [[1, true, 2], [200, false, 0.5]]);
 });

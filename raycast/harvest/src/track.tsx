@@ -5,6 +5,7 @@ import { Entry, Harvest, MetadataCache, Option, sameOption } from "./harvest";
 import { DayRow, formatHours, summarizeDay } from "./today";
 import { matchesSearch } from "./search";
 import { itemKey, rankItems, recordUse, Usage } from "./ranking";
+import { formatDuration, parseDuration, splitDuration } from "./duration";
 
 type Favorite = Option & { alias: string };
 const preferences = () => getPreferenceValues<{ token: string; accountId: string }>();
@@ -43,9 +44,25 @@ function SaveShortcut({ option, initialAlias, onSaved }: { option: Option; initi
   </Form>;
 }
 
+const QUICK_HOURS = [0.25, 0.5, 1, 2];
+
+function CustomTime({ option, onSubmit }: { option: Option; onSubmit: (option: Option, hours: number) => void }) {
+  const [error, setError] = useState<string>();
+  return <Form actions={<ActionPanel><Action.SubmitForm title="Add Time" onSubmit={(values: { duration: string }) => {
+    const hours = parseDuration(values.duration);
+    if (hours === undefined) { setError("Try 45m, 1h30, 1:30 or 1.5"); return; }
+    onSubmit(option, hours);
+  }} /></ActionPanel>}>
+    <Form.Description text={`${option.client.name} → ${option.project.name} → ${option.task.name}`} />
+    <Form.TextField id="duration" title="Time" placeholder="45m, 1h30, 1.5" error={error} onChange={() => setError(undefined)} />
+  </Form>;
+}
+
 export default function Command({ arguments: args }: LaunchProps<{ arguments: { project?: string } }>) {
   const query = normalize(args.project || "");
-  const [search, setSearch] = useState(["stop", "status"].includes(query) ? "" : query);
+  // "acme 30m" adds time instead of starting a timer.
+  const quick = splitDuration(query);
+  const [search, setSearch] = useState(["stop", "status"].includes(query) ? "" : quick?.name ?? query);
   const [options, setOptions] = useState<Option[]>(() => client().cachedOptions() || []);
   const [saved, setSaved] = useState<Favorite[]>([]);
   const [usage, setUsage] = useState<Usage>({});
@@ -72,18 +89,35 @@ export default function Command({ arguments: args }: LaunchProps<{ arguments: { 
     setLoading(true);
     try {
       const message = await client().start(option);
-      try {
-        const previous = JSON.parse(await LocalStorage.getItem<string>(usageKey()) || "{}") as Usage;
-        const next = recordUse(previous, option);
-        await LocalStorage.setItem(usageKey(), JSON.stringify(next));
-        setUsage(next);
-      } catch {
-        await showToast({ style: Toast.Style.Failure, title: "Timer is running; couldn't save item history" });
-      }
+      await remember(option, "Timer is running; couldn't save item history");
       await closeMainWindow();
       await showHUD(`${message}: ${option.project.name} · ${option.task.name}`);
     } catch (error) { await report(error); }
     finally { busy.current = false; setLoading(false); }
+  }
+
+  async function addTime(option: Option, hours: number) {
+    if (busy.current) return;
+    busy.current = true;
+    setLoading(true);
+    try {
+      await client().addTime(option, hours);
+      await remember(option, "Time added; couldn't save item history");
+      await closeMainWindow();
+      await showHUD(`Added ${formatDuration(hours)}: ${option.project.name} · ${option.task.name}`);
+    } catch (error) { await report(error); }
+    finally { busy.current = false; setLoading(false); }
+  }
+
+  async function remember(option: Option, failure: string) {
+    try {
+      const previous = JSON.parse(await LocalStorage.getItem<string>(usageKey()) || "{}") as Usage;
+      const next = recordUse(previous, option);
+      await LocalStorage.setItem(usageKey(), JSON.stringify(next));
+      setUsage(next);
+    } catch {
+      await showToast({ style: Toast.Style.Failure, title: failure });
+    }
   }
 
   async function stop() {
@@ -114,6 +148,8 @@ export default function Command({ arguments: args }: LaunchProps<{ arguments: { 
       // A saved command should skip loading the picker entirely.
       const favorite = shortcuts.find((f) => f.alias === query);
       if (allowDirect && favorite) { await start(favorite); return; }
+      const quickFavorite = quick && shortcuts.find((f) => f.alias === quick.name);
+      if (allowDirect && quick && quickFavorite) { await addTime(quickFavorite, quick.hours); return; }
       const api = client();
       // Projects render independently of the live timer request. A slow timer
       // endpoint must not delay browsing/searching the cached project list.
@@ -156,8 +192,15 @@ export default function Command({ arguments: args }: LaunchProps<{ arguments: { 
   const frequentKeys = new Set(frequentItems.map(itemKey));
   const otherItems = searching ? remaining.filter((o) => !frequentKeys.has(itemKey(o))) : [];
   const matchesOption = (option: Option, alias = "") => matchesSearch(search, [option.client.name, option.project.name, option.task.name, alias]);
+  const addTimeMenu = (option: Option) => <ActionPanel.Submenu title="Add Time" icon={Icon.PlusCircle} shortcut={{ modifiers: ["cmd"], key: "t" }}>
+    {QUICK_HOURS.map((hours) => <Action key={hours} title={formatDuration(hours)} onAction={() => addTime(option, hours)} />)}
+    <Action.Push title="Custom…" icon={Icon.Pencil} target={<CustomTime option={option} onSubmit={addTime} />} />
+  </ActionPanel.Submenu>;
+  // With "name 30m", Enter adds that time; otherwise it starts the timer.
   const actions = (option: Option, favorite?: Favorite) => <ActionPanel>
+    {quick && <Action title={`Add ${formatDuration(quick.hours)}`} icon={Icon.PlusCircle} onAction={() => addTime(option, quick.hours)} />}
     <Action title="Start Tracking" icon={Icon.Play} onAction={() => start(option)} />
+    {addTimeMenu(option)}
     {!favorite && <Action title={pins.includes(itemKey(option)) ? "Remove from Favorites" : "Add to Favorites"} icon={Icon.Star} shortcut={{ modifiers: ["cmd"], key: "d" }} onAction={async () => {
       const key = itemKey(option);
       const current = JSON.parse(await LocalStorage.getItem<string>(pinsKey()) || "[]") as string[];
@@ -189,7 +232,7 @@ export default function Command({ arguments: args }: LaunchProps<{ arguments: { 
     icon={r.running ? { source: Icon.CircleProgress50, tintColor: Color.Orange } : Icon.Clock}
     accessories={[...(r.running ? [{ tag: { value: "Running", color: Color.Orange } }] : []), { text: r.client.name }, { text: { value: formatHours(r.hours), color: r.running ? Color.Orange : Color.PrimaryText } }]}
     actions={r.running
-      ? <ActionPanel><Action title="Stop Timer" icon={Icon.Stop} onAction={stop} /><Action title="Refresh" icon={Icon.ArrowClockwise} shortcut={{ modifiers: ["cmd"], key: "r" }} onAction={refresh} /></ActionPanel>
+      ? <ActionPanel>{quick && <Action title={`Add ${formatDuration(quick.hours)}`} icon={Icon.PlusCircle} onAction={() => addTime(r, quick.hours)} />}<Action title="Stop Timer" icon={Icon.Stop} onAction={stop} />{addTimeMenu(r)}<Action title="Refresh" icon={Icon.ArrowClockwise} shortcut={{ modifiers: ["cmd"], key: "r" }} onAction={refresh} /></ActionPanel>
       : actions(r)} />;
 
   const totalLabel = `${formatHours(total)} h`;

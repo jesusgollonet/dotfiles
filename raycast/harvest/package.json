@@ -11,9 +11,9 @@
     "name": "track",
     "title": "Track",
     "subtitle": "Harvest",
-    "description": "Start a saved timer, choose a project/task, or enter stop or status.",
+    "description": "Start a saved timer, add time (acme 30m), choose a project/task, or enter stop or status.",
     "mode": "view",
-    "arguments": [{ "name": "project", "type": "text", "placeholder": "acme, atlas, stop, status", "required": false }]
+    "arguments": [{ "name": "project", "type": "text", "placeholder": "acme, acme 30m, stop, status", "required": false }]
   }],
   "preferences": [
     { "name": "token", "title": "Harvest Personal Access Token", "description": "Create at https://id.getharvest.com/developers", "type": "password", "required": true },

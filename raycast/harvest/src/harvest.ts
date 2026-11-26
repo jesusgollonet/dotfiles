@@ -159,14 +159,30 @@ export const harvestTimeZones: Readonly<Record<string, string>> = {
   "Tokelau Is.": "Pacific/Fakaofo"
 };
 
-export function localDate(now = new Date(), timeZone?: string): string {
-  // Accept Harvest's display names as well as standard IANA names. Resolve the
-  // actual zone rather than applying a fixed offset, so DST remains correct.
+// Accept Harvest's display names as well as standard IANA names. Resolve the
+// actual zone rather than applying a fixed offset, so DST remains correct.
+function zoneParts(now: Date, timeZone: string | undefined, options: Intl.DateTimeFormatOptions) {
   const zone = timeZone?.trim();
   const identifier = zone && Object.hasOwn(harvestTimeZones, zone) ? harvestTimeZones[zone] : zone;
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone: identifier, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(now);
-  const part = (type: string) => parts.find((p) => p.type === type)!.value;
+  const parts = new Intl.DateTimeFormat("en-US", { timeZone: identifier, ...options }).formatToParts(now);
+  return (type: string) => parts.find((p) => p.type === type)!.value;
+}
+
+export function localDate(now = new Date(), timeZone?: string): string {
+  const part = zoneParts(now, timeZone, { year: "numeric", month: "2-digit", day: "2-digit" });
   return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+// Minutes since local midnight in the Harvest profile's timezone.
+export function localMinutes(now = new Date(), timeZone?: string): number {
+  const part = zoneParts(now, timeZone, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  return Number(part("hour")) * 60 + Number(part("minute"));
+}
+
+// Harvest's start/end time format, e.g. "9:05am".
+export function clockTime(minutes: number): string {
+  const hour = Math.floor(minutes / 60);
+  return `${hour % 12 || 12}:${String(minutes % 60).padStart(2, "0")}${hour < 12 ? "am" : "pm"}`;
 }
 
 export function sameOption(a: Option, b: Option): boolean {
@@ -265,6 +281,49 @@ export class Harvest {
       return { id: user.id, timezone: user.timezone };
     };
     return this.cache ? this.cache.get("user", 24 * 60 * 60 * 1000, fetchUser, force) : fetchUser();
+  }
+
+  // Accounts track either durations or start/end times; this decides how added time is recorded.
+  async timestampMode(force = false): Promise<boolean> {
+    const fetchMode = async () => (await this.api<{ wants_timestamp_timers: boolean }>("company")).wants_timestamp_timers === true;
+    return this.cache ? this.cache.get("timestamp-mode", 24 * 60 * 60 * 1000, fetchMode, force) : fetchMode();
+  }
+
+  // Add finished time to today without touching the running timer. In duration
+  // mode it goes on top of today's note-free, unlocked, stopped entry for the
+  // task; otherwise (or in start/end-time mode) it becomes a new entry.
+  async addTime(option: Option, hours: number, now = new Date()): Promise<Entry> {
+    const user = await this.user();
+    const today = localDate(now, user.timezone);
+    const options = await this.options(true);
+    if (!options.some((o) => sameOption(o, option))) throw new Error("This project/task is no longer assigned. Refresh and choose another.");
+    const base = { project_id: option.project.id, task_id: option.task.id, spent_date: today };
+    let added: Entry;
+    if (await this.timestampMode()) {
+      // Record the block as ending now, so it stays within today.
+      const end = localMinutes(now, user.timezone);
+      const minutes = Math.round(hours * 60);
+      if (minutes > end) throw new Error("That's more time than has passed today. Add it in Harvest instead.");
+      added = await this.api<Entry>("time_entries", "POST", { ...base, started_time: clockTime(end - minutes), ended_time: clockTime(end) });
+    } else {
+      const entries = await this.list<Entry>(`time_entries?user_id=${user.id}&from=${today}&to=${today}&project_id=${option.project.id}&task_id=${option.task.id}`, "time_entries");
+      const target = entries.filter((e) => !e.is_locked && !e.notes && !e.is_running).sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
+      added = target
+        ? await this.api<Entry>(`time_entries/${target.id}`, "PATCH", { hours: Math.round((target.hours + hours) * 1e6) / 1e6 })
+        : await this.api<Entry>("time_entries", "POST", { ...base, hours });
+    }
+    this.mergeCachedDay(added);
+    return added;
+  }
+
+  // Put a changed entry into the cached day without altering which timer is running.
+  private mergeCachedDay(changed: Entry) {
+    const cached = this.cache?.peek<{ date: string; entries: Entry[] }>("day");
+    if (!cached || changed.spent_date !== cached.date) return;
+    const entry = { ...changed, notes: null };
+    const index = cached.entries.findIndex((e) => e.id === changed.id);
+    const entries = index >= 0 ? cached.entries.map((e, i) => i === index ? entry : e) : [...cached.entries, entry];
+    this.cache!.set("day", { date: cached.date, entries });
   }
 
   async running(userId: number): Promise<Entry[]> {
