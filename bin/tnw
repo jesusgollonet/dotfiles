@@ -1,30 +1,41 @@
 #!/usr/bin/env bash
-# New named worktree + two shell panes in the current tmux session.
+# Open a branch worktree with two shell panes in a tmux session.
 # Usage: tnw [--pane %id] [branch-name]
+# Outside tmux, --pane targets a pane on the default server.
 # Without a name, prompts interactively (also used by the tmux popup).
+# Reuses checked-out branches and their existing tmux windows in this session.
+# Otherwise uses a local branch, tracks a remote branch, or branches from HEAD.
 set -euo pipefail
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 die() { printf 'tnw: %s\n' "$*" >&2; exit 1; }
 pane="${TMUX_PANE:-}"
+explicit_pane=0
 if [ "${1:-}" = --pane ]; then
     [ "$#" -ge 2 ] || die '--pane requires a pane ID'
-    pane="$2"
+    case "$2" in
+        %|%*[!0-9]*) die '--pane requires a pane ID like %1' ;;
+        %*) pane="$2" ;;
+        *) die '--pane requires a pane ID like %1' ;;
+    esac
+    explicit_pane=1
     shift 2
 fi
 case "${1:-}" in
-    -h|--help) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 0 ;;
 esac
-[ "$#" -le 1 ] || die 'usage: tnw [branch-name]'
+[ "$#" -le 1 ] || die 'usage: tnw [--pane %id] [branch-name]'
 if [ "$#" -eq 0 ] && [ -t 0 ]; then
     # Leave popup failures visible until acknowledged.
     trap 'status=$?; if [ "$status" -ne 0 ]; then printf "\nPress Enter to close."; read -r _; fi' EXIT
 fi
-[ -n "${TMUX:-}" ] || die 'run this inside a tmux session'
+[ -n "${TMUX:-}" ] || [ "$explicit_pane" -eq 1 ] || die 'run this inside a tmux session'
 command -v tmux >/dev/null || die 'tmux not found'
 if [ -n "$pane" ]; then
-    session="$(tmux display-message -p -t "$pane" '#{session_id}')"
+    if ! session="$(tmux display-message -p -t "$pane" '#{session_id}')" || [ -z "$session" ]; then
+        die "could not find pane $pane"
+    fi
 else
     session="$(tmux display-message -p '#{session_id}')"
 fi
@@ -36,7 +47,7 @@ name="${1:-}"
 if [ -z "$name" ]; then
     if [ -t 0 ]; then
         trap 'exit 0' INT
-        printf 'New worktree branch (from current HEAD):\nEsc / Ctrl-C to cancel\n> '
+        printf 'Worktree branch (existing or new from current HEAD):\nEsc / Ctrl-C to cancel\n> '
         # Read keys without terminal echo so Escape can cancel before Enter.
         while true; do
             IFS= read -r -s -n 1 key || exit 0
@@ -76,7 +87,7 @@ if [ -z "$name" ]; then
         done
         trap - INT
     else
-        printf 'New worktree branch (from current HEAD): '
+        printf 'Worktree branch (existing or new from current HEAD): '
         IFS= read -r name || exit 0
     fi
     [ -n "$name" ] || exit 0
@@ -86,33 +97,87 @@ case "$name" in
     [!a-zA-Z0-9]*|*[!a-zA-Z0-9._/-]*) die 'use letters, numbers, dots, dashes, underscores or slashes; start with a letter or number' ;;
 esac
 git check-ref-format --branch "$name" >/dev/null 2>&1 || die "invalid branch name: $name"
-if git show-ref --verify --quiet "refs/heads/$name"; then
-    die "branch '$name' already exists; choose a new name"
+# The first entry is the main checkout, including when invoked from a worktree.
+main_root=''
+worktree=''
+checkout=''
+while IFS= read -r -d '' field; do
+    case "$field" in
+        worktree\ *) checkout="${field#worktree }"; [ -n "$main_root" ] || main_root="$checkout" ;;
+        "branch refs/heads/$name") worktree="$checkout" ;;
+    esac
+done < <(git worktree list --porcelain -z)
+if [ -n "$worktree" ]; then
+    [ -d "$worktree" ] && [ ! -L "$worktree" ] || die "worktree directory is unavailable: $worktree"
+    printf 'Reusing %s\n' "$worktree"
+else
+    worktree="${main_root}.worktrees/$name"
+    [ ! -e "$worktree" ] && [ ! -L "$worktree" ] || die "path already exists: $worktree"
+    # Match remote branch names literally, including names containing slashes.
+    # As with Git checkout, use checkout.defaultRemote to resolve multiple matches.
+    remote_refs=()
+    while IFS= read -r remote; do
+        if git show-ref --verify --quiet "refs/remotes/$remote/$name" &&
+            ! git symbolic-ref -q "refs/remotes/$remote/$name" >/dev/null; then
+            remote_refs+=("$remote/$name")
+        fi
+    done < <(git remote)
+    mkdir -p "$(dirname "$worktree")"
+    if git show-ref --verify --quiet "refs/heads/$name"; then
+        git worktree add "$worktree" "$name"
+    elif [ "${#remote_refs[@]}" -gt 0 ]; then
+        remote_ref="${remote_refs[0]}"
+        if [ "${#remote_refs[@]}" -gt 1 ]; then
+            preferred="$(git config --get checkout.defaultRemote || true)"
+            remote_ref=''
+            for candidate in "${remote_refs[@]}"; do
+                [ "$candidate" != "$preferred/$name" ] || remote_ref="$candidate"
+            done
+            [ -n "$remote_ref" ] || die "branch '$name' exists on multiple remotes; set checkout.defaultRemote"
+        fi
+        git worktree add --track -b "$name" "$worktree" "$remote_ref"
+    else
+        git worktree add -b "$name" "$worktree" HEAD
+    fi
 fi
 
-# The first entry is the main checkout, including when invoked from a worktree.
-main_root="$(git -c core.quotePath=false worktree list --porcelain | sed -n '1s/^worktree //p')"
-worktree="${main_root}.worktrees/$name"
-[ ! -e "$worktree" ] && [ ! -L "$worktree" ] || die "path already exists: $worktree"
-mkdir -p "$(dirname "$worktree")"
-git worktree add -b "$name" "$worktree" HEAD
-
-# Bring over ignored local files from the main checkout: .env files and node_modules
-# by default, plus gitignore-style patterns listed in the main checkout's .worktreeinclude.
-# cp -c clones on APFS, so even large node_modules copy fast and share disk until changed.
-include_args=(--exclude='.env*' --exclude='node_modules/')
-[ -f "$main_root/.worktreeinclude" ] && include_args+=(--exclude-from="$main_root/.worktreeinclude")
-while IFS= read -r -d '' path; do
-    git -C "$main_root" check-ignore -q -- "$path" || continue
-    path="${path%/}"
-    [ ! -e "$worktree/$path" ] || continue
-    mkdir -p "$(dirname "$worktree/$path")"
-    printf 'Copying %s\n' "$path"
-    cp -Rc "$main_root/$path" "$worktree/$path" || printf 'tnw: could not copy %s\n' "$path" >&2
-done < <(git -C "$main_root" ls-files -z --others --ignored --directory "${include_args[@]}")
+if [ "$worktree" != "$main_root" ]; then
+    # Bring over ignored local files from the main checkout: .env files and node_modules
+    # by default, plus gitignore-style patterns listed in the main checkout's .worktreeinclude.
+    # cp -c clones on APFS, so even large node_modules copy fast and share disk until changed.
+    include_args=(--exclude='.env*' --exclude='node_modules/')
+    [ -f "$main_root/.worktreeinclude" ] && include_args+=(--exclude-from="$main_root/.worktreeinclude")
+    while IFS= read -r -d '' path; do
+        git -C "$main_root" check-ignore -q -- "$path" || continue
+        path="${path%/}"
+        destination="$worktree/$path"
+        [ ! -e "$destination" ] && [ ! -L "$destination" ] || continue
+        destination_dir="$(dirname "$destination")"
+        # An existing parent link could redirect the copy outside the worktree.
+        parent="$destination_dir"
+        while [ "$parent" != "$worktree" ]; do
+            if [ -L "$parent" ] || { [ -e "$parent" ] && [ ! -d "$parent" ]; }; then
+                continue 2
+            fi
+            parent="${parent%/*}"
+        done
+        mkdir -p "$destination_dir"
+        printf 'Copying %s\n' "$path"
+        cp -Rcn "$main_root/$path" "$destination" || printf 'tnw: could not copy %s\n' "$path" >&2
+    done < <(git -C "$main_root" ls-files -z --others --ignored --directory "${include_args[@]}")
+fi
 
 # Preserve the checkout if tmux setup fails, and say where to recover it.
 trap 'printf "tnw: window setup failed; branch and worktree kept at %s\n" "$worktree" >&2' ERR
+# Recognize both tnw windows and shells already opened in this checkout.
+while IFS='|' read -r window saved_path pane_path; do
+    if [ "$saved_path" = "$worktree" ] || [[ "$pane_path" = "$worktree" || "$pane_path" = "$worktree/"* ]]; then
+        tmux select-window -t "$window"
+        trap - ERR
+        printf 'Opened %s in %s\n' "$name" "$worktree"
+        exit 0
+    fi
+done < <(tmux list-panes -s -t "$session" -F '#{window_id}|#{@worktree_path}|#{pane_current_path}')
 window="$(tmux new-window -d -P -F '#{window_id}' -t "$session:" -n "$name" -c "$worktree")"
 tmux set-option -w -t "$window" automatic-rename off
 tmux set-option -w -t "$window" allow-rename off
