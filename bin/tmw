@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Open persistent project workspaces on local or SSH-accessible machines."""
+
+import argparse
+import base64
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+# Reserve a live pane until remain-on-exit is set and the real command is launched.
+PENDING_PANE = "exec sleep 3600"
+
+
+def run(*args, check=True, capture=True):
+    result = subprocess.run(args, capture_output=capture, text=True)
+    if check and result.returncode:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise ValueError(detail or f"{args[0]} {args[1]} exited with status {result.returncode}")
+    return result
+
+
+def output(*args):
+    return run(*args).stdout.rstrip("\n")
+
+
+def tmux(*args):
+    return output("tmux", *args)
+
+
+def identifier(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value):
+        raise ValueError(f"expected a lowercase name with letters, digits or single hyphens: {value!r}")
+    return value
+
+
+def mapping(value, field):
+    if not isinstance(value, dict):
+        raise ValueError(f"{field} must be an object")
+    return value
+
+
+def command(value, field):
+    if value is not None and (not isinstance(value, str) or not value.strip() or "\0" in value):
+        raise ValueError(f"{field} must be a shell command or null")
+    return value
+
+
+def config_file():
+    default = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "tmw/config.json"
+    if "TMW_CONFIG" in os.environ:
+        return mapping(json.loads(Path(os.environ["TMW_CONFIG"]).expanduser().read_text()), "config")
+    return mapping(json.loads(default.read_text()), "config") if default.exists() else {}
+
+
+def resolve(args, config):
+    hosts = mapping(config.get("hosts", {}), "hosts")
+    projects = mapping(config.get("projects", {}), "projects")
+    groups = mapping(config.get("groups", {}), "groups")
+    defaults = mapping(config.get("defaults", {}), "defaults")
+    local = config.get("local_host", "local")
+    if local != "local" and identifier(local) not in hosts:
+        raise ValueError(f"local_host {local!r} is missing from hosts")
+
+    project, checkout = {}, None
+    if args.action != "list":
+        if args.project in projects:
+            project_id = identifier(args.project)
+            project = mapping(projects[project_id], f"projects.{project_id}")
+        elif args.project.startswith((".", "/", "~/")):
+            checkout = Path(args.project).expanduser().resolve()
+            slug = re.sub(r"[^a-z0-9]+", "-", checkout.name.lower()).strip("-") or "project"
+            digest = hashlib.sha256(os.fsencode(checkout)).hexdigest()[:12]
+            project_id = f"{slug}-path-{digest}"
+        else:
+            raise ValueError(f"unknown project {args.project!r}; use a configured name or an explicit path")
+
+    host_id = args.on or project.get("host")
+    if host_id is None and "group" in project:
+        group = identifier(project["group"])
+        if group not in groups:
+            raise ValueError(f"group {group!r} has no default host")
+        host_id = groups[group]
+    host_id = local if host_id in (None, "local") else identifier(host_id)
+    if host_id != "local" and host_id not in hosts:
+        raise ValueError(f"unknown host {host_id!r}")
+    host = {} if host_id == "local" else mapping(hosts[host_id], f"hosts.{host_id}")
+    ssh = None
+    if host_id != local:
+        ssh = host.get("ssh")
+        if not isinstance(ssh, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", ssh):
+            raise ValueError(f"hosts.{host_id}.ssh must be an SSH config alias")
+    mosh = host.get("mosh", False)
+    if not isinstance(mosh, bool):
+        raise ValueError(f"hosts.{host_id}.mosh must be true or false")
+
+    plan = {"action": args.action, "host": host_id}
+    if ssh and mosh:
+        plan["mosh"] = True
+    if args.action == "list":
+        return ssh, plan
+    if checkout is not None:
+        if ssh:
+            raise ValueError("remote workspaces require a configured project with a path on that host")
+        path = str(checkout)
+    else:
+        paths = mapping(project.get("paths"), f"projects.{project_id}.paths")
+        path = paths.get(host_id)
+        if not isinstance(path, str) or not path.startswith(("/", "~/")):
+            raise ValueError(f"{project_id!r} needs an absolute or ~/ path for host {host_id!r}")
+
+    name = identifier(args.name)
+    plan.update(project=project_id, name=name, session=f"tmw-{project_id}--{name}",
+                checkout=path, attach=args.action == "attach")
+    if args.action == "attach":
+        return ssh, plan
+
+    services = mapping(host.get("services", {}), f"hosts.{host_id}.services")
+    requested = project.get("services", [])
+    if not isinstance(requested, list):
+        raise ValueError("project services must be a list of host service names")
+    required = {}
+    for service_id in map(identifier, requested):
+        if service_id not in services:
+            raise ValueError(f"host {host_id!r} has no service named {service_id!r}")
+        service = mapping(services[service_id], f"services.{service_id}")
+        service_path = service.get("path")
+        if not isinstance(service_path, str) or not service_path.startswith(("/", "~/")):
+            raise ValueError(f"services.{service_id}.path must be absolute or start with ~/")
+        start = command(service.get("command"), f"services.{service_id}.command")
+        if start is None:
+            raise ValueError(f"services.{service_id} requires a command")
+        required[service_id] = {"path": service_path, "command": start}
+
+    tools = mapping(project.get("tools", {}), "project tools")
+    tools = {identifier(key): command(value, f"tools.{key}") for key, value in tools.items()}
+    branch = args.branch
+    if branch is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch):
+        raise ValueError("branch must start with a letter or number and use Git branch characters")
+    server = None if args.no_server else command(project.get("server"), "server")
+    if args.port is not None and (server is None or not 1 <= args.port <= 65535):
+        raise ValueError("--port requires a workspace server and a port from 1 to 65535")
+    plan.update(action="open", branch=branch, port=args.port,
+                editor=command(project.get("editor", defaults.get("editor", "vim .")), "editor"),
+                agent=command(project.get("agent", defaults.get("agent", "codex")), "agent"),
+                server=server, tools=tools, services=required,
+                attach=args.action == "open" and not args.detach
+                and sys.stdin.isatty() and sys.stdout.isatty())
+    return ssh, plan
+
+
+def directory(value):
+    path = Path(value).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"directory does not exist on the target: {path}")
+    return str(path)
+
+
+def worktree(checkout, branch):
+    def git(*args):
+        return output("git", "-C", checkout, *args)
+
+    git("check-ref-format", "--branch", branch)
+    root = Path(git("rev-parse", "--show-toplevel"))
+    subdir = Path(checkout).relative_to(root)
+    listing = run("git", "-C", checkout, "worktree", "list", "--porcelain", "-z", check=False)
+    if listing.returncode:
+        # Git before 2.36 only supports the line-delimited porcelain output.
+        listing_text, separator = git("worktree", "list", "--porcelain"), "\n"
+    else:
+        listing_text, separator = listing.stdout, "\0"
+    paths = {}
+    for entry in listing_text.split(separator * 2):
+        path, *fields = entry.split(separator)
+        if path.startswith("worktree "):
+            paths[Path(path[9:])] = fields
+    for path, fields in paths.items():
+        if f"branch refs/heads/{branch}" in fields:
+            return directory(path / subdir)
+
+    path = Path(str(next(iter(paths))) + ".worktrees") / branch
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"worktree path already exists: {path}")
+    local_ref = f"refs/heads/{branch}"
+    if local_ref in git("for-each-ref", "--format=%(refname)", local_ref).splitlines():
+        git("worktree", "add", str(path), branch)
+    else:
+        refs = git("for-each-ref", "--format=%(refname) %(symref)", "refs/remotes").splitlines()
+        direct_refs = {ref[:-1] for ref in refs if ref.endswith(" ")}
+        candidates = [f"{remote}/{branch}" for remote in git("remote").splitlines()
+                      if f"refs/remotes/{remote}/{branch}" in direct_refs]
+        if len(candidates) > 1:
+            preferred = run("git", "-C", checkout, "config", "--get", "checkout.defaultRemote",
+                            check=False).stdout.strip()
+            candidates = [candidate for candidate in candidates if candidate == f"{preferred}/{branch}"]
+            if not candidates:
+                raise ValueError(f"branch {branch!r} exists on multiple remotes; set checkout.defaultRemote")
+        if candidates:
+            git("worktree", "add", "--track", "-b", branch, str(path), f"refs/remotes/{candidates[0]}")
+        else:
+            git("worktree", "add", "-b", branch, str(path), "HEAD")
+    return directory(path / subdir)
+
+
+@contextmanager
+def launch_lock():
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tmw"
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (cache / "launch.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def sessions():
+    result = run("tmux", "list-sessions", "-F", "#{session_name}\t#{@tmw}", check=False)
+    if result.returncode and not (
+        "no server running" in result.stderr or "No such file or directory" in result.stderr
+    ):
+        raise ValueError(result.stderr.strip() or "could not list tmux sessions")
+    return dict(line.split("\t", 1) for line in result.stdout.splitlines())
+
+
+def pane_launch(pane, role, path, value, keep_dead=False):
+    """Start a pane. Workspace panes are ordinary shells with the command typed in,
+    so quitting it returns to the prompt. Services run the command directly and keep
+    their pane after exit for diagnosis."""
+    tmux("set-option", "-p", "-t", pane, "@tmw_role", role)
+    shell = tmux("show-options", "-gv", "default-shell")
+    if keep_dead:
+        tmux("set-option", "-w", "-t", pane, "remain-on-exit", "on")
+        tmux("respawn-pane", "-k", "-t", pane, "-c", path, shlex.join([shell, "-ilc", value]))
+        return
+    tmux("respawn-pane", "-k", "-t", pane, "-c", path, shlex.join([shell, "-il"]))
+    if value is not None:
+        tmux("send-keys", "-t", pane, "-l", value)
+        tmux("send-keys", "-t", pane, "Enter")
+
+
+@contextmanager
+def new_session(name, window, path, env):
+    args = ["new-session", "-d", "-P", "-F", "#{pane_id}", "-s", name, "-n", window, "-c", path]
+    for key, value in env.items():
+        args.extend(("-e", f"{key}={value}"))
+    pane = tmux(*args, PENDING_PANE)
+    try:
+        yield pane
+    except BaseException:
+        # This session was created by this invocation. Keep any checkout for retry.
+        run("tmux", "kill-session", "-t", f"={name}", check=False)
+        raise
+
+
+def ensure_service(host, name, service):
+    session = f"tmw-service-{name}"
+    existing = sessions()
+    if session in existing:
+        saved = json.loads(existing[session]) if existing[session] else None
+        if saved is None or saved.get("service") != name:
+            raise ValueError(f"tmux session {session!r} is already in use")
+        if tmux("display-message", "-p", "-t", f"={session}:", "#{pane_dead}") == "1":
+            print(f"tmw: {session} has exited; inspect it in tmux", file=sys.stderr)
+        return
+
+    path = directory(service["path"])
+    with new_session(session, name, path, {"TMW_HOST": host}) as pane:
+        pane_launch(pane, name, path, service["command"], keep_dead=True)
+        tmux("set-option", "-t", pane, "@tmw", json.dumps({"service": name, "path": path}))
+
+
+def get_workspace(plan, create):
+    name = plan["session"]
+    checkout = str(Path(plan["checkout"]).expanduser().resolve())
+    identity = {"project": plan["project"], "name": plan["name"], "checkout": checkout}
+    existing = sessions()
+    if name in existing:
+        saved = json.loads(existing[name]) if existing[name] else None
+        if saved is None or any(saved.get(key) != value for key, value in identity.items()):
+            raise ValueError(f"tmux session {name!r} belongs to a different workspace")
+        if create and any(plan[key] != saved.get(key) for key in ("branch", "port")):
+            raise ValueError(f"{name} already exists with different branch or port settings; use attach")
+        return saved
+    if not create:
+        raise ValueError(f"no workspace {name!r} on {plan['host']}")
+
+    path = directory(checkout)
+    if plan["branch"] is not None:
+        path = worktree(path, plan["branch"])
+    for service_id, service in plan["services"].items():
+        ensure_service(plan["host"], service_id, service)
+
+    env = {"TMW_HOST": plan["host"], "TMW_PROJECT": plan["project"], "TMW_WORKSPACE": plan["name"]}
+    if plan["port"] is not None:
+        env["TMW_PORT"] = str(plan["port"])
+    saved = dict(identity, path=path, branch=plan["branch"], port=plan["port"])
+    with new_session(name, "code", path, env) as left:
+        right = tmux("split-window", "-h", "-d", "-P", "-F", "#{pane_id}", "-t", left,
+                     "-c", path, PENDING_PANE)
+        pane_launch(left, "editor", path, plan["editor"])
+        pane_launch(right, "agent", path, plan["agent"])
+        windows = [(role, value) for role, value in (("server", plan["server"]), ("tools", plan["tools"]))
+                   if value]
+        for window, value in windows:
+            pane = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"={name}:",
+                        "-n", window, "-c", path, PENDING_PANE)
+            if window == "server":
+                pane_launch(pane, window, path, value)
+            else:
+                panes = [pane]
+                for _ in range(len(value) - 1):
+                    panes.append(tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", pane,
+                                      "-c", path, PENDING_PANE))
+                    tmux("select-layout", "-t", pane, "tiled")
+                for tool_pane, (role, tool_command) in zip(panes, value.items()):
+                    pane_launch(tool_pane, role, path, tool_command)
+        tmux("select-pane", "-t", right)
+        tmux("set-option", "-t", left, "@tmw", json.dumps(saved))
+    return saved
+
+
+def execute(plan):
+    if plan["action"] == "list":
+        for name, raw in sessions().items():
+            if name.startswith("tmw-") and raw:
+                print(f"{plan['host']}\t{name}\t{json.loads(raw)['path']}")
+        return 0
+    with launch_lock():
+        workspace = get_workspace(plan, create=plan["action"] == "open")
+    name = plan["session"]
+    if plan["attach"]:
+        action = "switch-client" if os.environ.get("TMUX") else "attach-session"
+        return run("tmux", action, "-t", f"={name}", check=False, capture=False).returncode
+    print(f"{plan['host']}\t{name}\t{workspace['path']}")
+    return 0
+
+
+def main():
+    # SSH's non-interactive PATH may omit Homebrew and user-installed tools.
+    os.environ["PATH"] += f":{Path.home() / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin"
+    if len(sys.argv) == 3 and sys.argv[1] == "_run":
+        return execute(json.loads(base64.urlsafe_b64decode(sys.argv[2])))
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action, help_text in (
+        ("open", "create or reopen a workspace"),
+        ("plan", "show placement and launch commands without contacting the host"),
+        ("attach", "attach to an existing workspace"),
+        ("list", "list tmw sessions on a host"),
+    ):
+        cli = sub.add_parser(action, help=help_text)
+        cli.add_argument("--on", metavar="HOST", help="select a configured host or local")
+        if action != "list":
+            cli.add_argument("project", help="configured project name or explicit local path")
+            cli.add_argument("name", help="workspace name within the project")
+        if action in ("open", "plan"):
+            cli.add_argument("--branch", help="use or create a Git worktree for this branch")
+            cli.add_argument("--no-server", action="store_true", help="skip the workspace dev server")
+            cli.add_argument("--port", type=int, help="pass TMW_PORT to workspace commands")
+            cli.add_argument("--detach", action="store_true", help="open without attaching")
+    args = parser.parse_args()
+    ssh, plan = resolve(args, config_file())
+    if args.action == "plan":
+        plan.pop("attach")
+        print(json.dumps(dict(plan, ssh=ssh), indent=2))
+        return 0
+    if ssh:
+        # With mosh, ssh only creates or checks the workspace; mosh carries the attached session.
+        mosh = plan.pop("mosh", False) and plan.get("attach")
+        if mosh:
+            plan["attach"] = False
+        payload = base64.urlsafe_b64encode(json.dumps(plan).encode()).decode()
+        remote = f'exec "$HOME/.dotfiles/bin/tmw" _run {shlex.quote(payload)}'
+        tty = "-t" if plan.get("attach") else "-T"
+        quiet = {"stdout": subprocess.DEVNULL} if mosh else {}
+        code = subprocess.run(["ssh", tty, "--", ssh, remote], **quiet).returncode
+        if not mosh or code:
+            return code
+        return run("mosh", ssh, "--", "tmux", "attach-session", "-t", f"={plan['session']}",
+                   check=False, capture=False).returncode
+    return execute(plan)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as exc:
+        print(f"tmw: {exc}", file=sys.stderr)
+        sys.exit(1)

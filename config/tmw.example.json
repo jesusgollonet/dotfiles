@@ -1,0 +1,68 @@
+{
+  "local_host": "personal-mac",
+  "defaults": {
+    "editor": "vim .",
+    "agent": "codex"
+  },
+  "groups": {
+    "personal": "personal-linux",
+    "work": "work-linux"
+  },
+  "hosts": {
+    "personal-linux": {
+      "ssh": "personal-linux",
+      "mosh": true
+    },
+    "work-linux": {
+      "ssh": "work-linux",
+      "mosh": true,
+      "services": {
+        "hydra": {
+          "path": "~/src/hydra",
+          "command": "./start-hydra"
+        }
+      }
+    },
+    "personal-mac": {
+      "ssh": "personal-mac"
+    },
+    "work-mac": {
+      "ssh": "work-mac"
+    }
+  },
+  "projects": {
+    "cli": {
+      "group": "personal",
+      "paths": {
+        "personal-linux": "~/src/cli",
+        "personal-mac": "~/Developer/cli"
+      }
+    },
+    "web": {
+      "group": "work",
+      "paths": {
+        "work-linux": "~/src/web",
+        "work-mac": "~/Developer/web"
+      },
+      "server": "npm run dev -- --port ${TMW_PORT:-3000}"
+    },
+    "hydra-project": {
+      "group": "work",
+      "paths": {
+        "work-linux": "~/src/hydra-project"
+      },
+      "services": ["hydra"],
+      "tools": {
+        "hydra-logs": "tmux capture-pane -p -S -100 -t '=tmw-service-hydra:'",
+        "aws-environments": "aws configure list-profiles"
+      }
+    },
+    "tv-app": {
+      "group": "personal",
+      "host": "personal-mac",
+      "paths": {
+        "personal-mac": "~/Developer/tv-app"
+      }
+    }
+  }
+}

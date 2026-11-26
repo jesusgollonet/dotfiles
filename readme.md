@@ -2,6 +2,7 @@
 
 ## Docs
 - [Vim](vim.md) - plugins, keybindings, and shortcuts
+- [TMW workspaces](tmux/workspaces.md) - open an editor and agent on a local or remote machine
 
 ## How to install
 - clone this repo
