@@ -32,12 +32,14 @@ window_command() {
   fi
 }
 
+# Create the session, then (re)add any machine whose window was closed.
 if ! outer has-session -t "=$session" 2>/dev/null; then
-  first=$1; shift
-  outer new-session -d -s "$session" -n "$first" "$(window_command "$first")"
-  for host in "$@"; do
-    outer new-window -d -t "=$session:" -n "$host" "$(window_command "$host")"
-  done
+  outer new-session -d -s "$session" -n "$1" "$(window_command "$1")"
 fi
+open_windows=$(outer list-windows -t "=$session" -F '#W')
+for host in "$@"; do
+  printf '%s\n' "$open_windows" | grep -qx "$host" ||
+    outer new-window -d -t "=$session:" -n "$host" "$(window_command "$host")"
+done
 
 exec tmux -L "$socket" -f "$conf" attach -t "=$session"
