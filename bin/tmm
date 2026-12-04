@@ -1,6 +1,6 @@
 #!/bin/sh
 # tmm — tmux machines: one outer tmux window per machine, each running that
-# machine's own tmux. Ctrl-F7/F9 switch machine, Ctrl-F8 reconnects,
+# machine's own tmux. Ctrl-F7/F9 switch machine, Shift-F8 reconnects,
 # Ctrl-F10 detaches. See tmux/machines.conf.
 #
 # usage: tmm [machine ...]   (default: local mendivil mendivil2)
@@ -28,7 +28,7 @@ window_command() {
     printf 'env -u TMUX sh -c %s' "'$attach_inner'"
   else
     # Retry only when ssh itself fails (255); a normal detach or exit stops.
-    printf '%s' "while :; do ssh -t $1 '$attach_inner'; [ \$? -eq 255 ] || break; echo 'tmm: lost $1, retrying in 3s (Ctrl-C stops, Ctrl-F8 restarts)'; sleep 3; done"
+    printf '%s' "while :; do ssh -t $1 '$attach_inner'; [ \$? -eq 255 ] || break; echo 'tmm: lost $1, retrying in 3s (Ctrl-C stops, Shift-F8 restarts)'; sleep 3; done"
   fi
 }
 
