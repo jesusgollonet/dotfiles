@@ -1,0 +1,43 @@
+#!/bin/sh
+# tmm — tmux machines: one outer tmux window per machine, each running that
+# machine's own tmux. Ctrl-F7/F9 switch machine, Ctrl-F8 reconnects,
+# Ctrl-F10 detaches. See tmux/machines.conf.
+#
+# usage: tmm [machine ...]   (default: local mendivil mendivil2)
+#        TMM_HOSTS="local mendivil" tmm
+# "local" means this laptop; any other name is an ssh host.
+
+set -eu
+
+socket=machines
+session=machines
+conf="$HOME/.dotfiles/tmux/machines.conf"
+outer() { env -u TMUX tmux -L "$socket" -f "$conf" "$@"; }
+
+[ $# -gt 0 ] || set -- ${TMM_HOSTS:-local mendivil mendivil2}
+
+if [ -n "${TMUX:-}" ]; then
+  echo "tmm: run this outside tmux (e.g. a fresh iTerm tab)" >&2
+  exit 1
+fi
+
+attach_inner='tmux attach 2>/dev/null || tmux new'
+
+window_command() {
+  if [ "$1" = local ]; then
+    printf 'env -u TMUX sh -c %s' "'$attach_inner'"
+  else
+    # Retry only when ssh itself fails (255); a normal detach or exit stops.
+    printf '%s' "while :; do ssh -t $1 '$attach_inner'; [ \$? -eq 255 ] || break; echo 'tmm: lost $1, retrying in 3s (Ctrl-C stops, Ctrl-F8 restarts)'; sleep 3; done"
+  fi
+}
+
+if ! outer has-session -t "=$session" 2>/dev/null; then
+  first=$1; shift
+  outer new-session -d -s "$session" -n "$first" "$(window_command "$first")"
+  for host in "$@"; do
+    outer new-window -d -t "=$session:" -n "$host" "$(window_command "$host")"
+  done
+fi
+
+exec tmux -L "$socket" -f "$conf" attach -t "=$session"
