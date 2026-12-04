@@ -3,7 +3,7 @@
 ## Docs
 - [Vim](vim.md) - plugins, keybindings, and shortcuts
 - [TMW workspaces](tmux/workspaces.md) - open an editor and agent on a local or remote machine
-- `bin/tmm` - one tmux window per machine (laptop, mendivil, mendivil2); Ctrl-F7/F9 switch machine, Ctrl-F8 reconnect, Ctrl-F10 detach. Config in `tmux/machines.conf`
+- `bin/tmm` - one tmux window per machine (laptop, mendivil, mendivil2); Ctrl-F7/F9 open it from a plain shell and switch machine, Ctrl-F8 reconnect, Ctrl-F10 detach. Config in `tmux/machines.conf`
 
 ## How to install
 - clone this repo

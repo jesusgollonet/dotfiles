@@ -24,7 +24,10 @@ bindkey "^[[B" down-line-or-beginning-search # Down
 # both ⏪ F7 and ⏩ F9 attach to tmux session (cycle through behaviour)
 bindkey -s '^[[18~' 'tmux attach\n'
 bindkey -s '^[[20~' 'tmux attach\n'
-# F8 ⏯  lists current tmux sessions  
+# Ctrl + ⏪ F7 / ⏩ F9 open the machines layer (bin/tmm)
+bindkey -s '^[[18;5~' 'tmm\n'
+bindkey -s '^[[20;5~' 'tmm\n'
+# F8 ⏯  lists current tmux sessions
 bindkey -s '^[[19~' 'tmux ls\n'
 # F5 opens lazygit
 bindkey '^[[15~' enter_lazygit
